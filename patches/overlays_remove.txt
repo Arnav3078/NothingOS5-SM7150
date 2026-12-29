@@ -1,0 +1,2 @@
+# Conflicting SM-A325F / MediaTek overlays to strip from donor product/overlay
+A32Biometrics.apk
