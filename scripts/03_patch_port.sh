@@ -406,7 +406,7 @@ echo "    Installed /system/lib64/libnetd_updatable_m51.so"
 M51_SC_LIB="$ROOTFS/system/system/lib64/libservice-connectivity_m51.so"
 SC_TMP="$(mktemp -d)"
 SC_INNER="$DONOR_TETHER_APEX"
-if [[ "$DONOR_TETHER_APEX" == *.capex ]]; then
+if [[ "$DONOR_TETHER_APEX" == *.capex ]] || sudo unzip -l "$DONOR_TETHER_APEX" | grep -q "original_apex"; then
   sudo unzip -oq "$DONOR_TETHER_APEX" original_apex -d "$SC_TMP"
   SC_INNER="$SC_TMP/original_apex"
 fi
