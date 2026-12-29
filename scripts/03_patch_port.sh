@@ -302,7 +302,7 @@ fi
 echo "    Found donor tethering apex: $DONOR_TETHER_APEX"
 DT_TMP="$(mktemp -d)"
 INNER_APEX="$DONOR_TETHER_APEX"
-if [[ "$DONOR_TETHER_APEX" == *.capex ]]; then
+if [[ "$DONOR_TETHER_APEX" == *.capex ]] || sudo unzip -l "$DONOR_TETHER_APEX" | grep -q "original_apex"; then
   sudo unzip -oq "$DONOR_TETHER_APEX" original_apex -d "$DT_TMP"
   INNER_APEX="$DT_TMP/original_apex"
 fi
