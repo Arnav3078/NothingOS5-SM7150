@@ -291,12 +291,15 @@ if command -v chcon >/dev/null 2>&1; then
 fi
 
 # Patch donor libnetd_updatable.so from com.android.tethering.apex to bypass 4.19/5.4 abort on LostPrime 4.14.357
-DONOR_TETHER_APEX="$(sudo find "$ROOTFS/system" -maxdepth 4 \( -name "com.android.tethering.apex" -o -name "com.android.tethering.capex" \) 2>/dev/null | head -n1 || true)"
+DONOR_TETHER_APEX="$(sudo find "$ROOTFS/system" "$ROOTFS/system_ext" "$ROOTFS/product" -maxdepth 5 \( -name "*tethering*.apex" -o -name "*tethering*.capex" \) 2>/dev/null | head -n1 || true)"
 M51_NETD_LIB="$ROOTFS/system/system/lib64/libnetd_updatable_m51.so"
 if [ -z "$DONOR_TETHER_APEX" ] || [ ! -f "$DONOR_TETHER_APEX" ]; then
-  echo "ERROR: donor com.android.tethering.(c)apex not found under $ROOTFS/system" >&2
+  echo "    Available apex files under /system/system/apex:" >&2
+  sudo ls -la "$ROOTFS/system/system/apex" >&2 || true
+  echo "ERROR: donor tethering (c)apex not found under $ROOTFS/{system,system_ext,product}" >&2
   exit 1
 fi
+echo "    Found donor tethering apex: $DONOR_TETHER_APEX"
 DT_TMP="$(mktemp -d)"
 INNER_APEX="$DONOR_TETHER_APEX"
 if [[ "$DONOR_TETHER_APEX" == *.capex ]]; then
