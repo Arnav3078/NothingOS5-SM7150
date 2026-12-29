@@ -35,8 +35,19 @@ print("erofs" if erofs == 0xE0F5E1E2 else ("ext4" if ext4 == 0xEF53 else "unknow
 ' "$img")"
 
   if [ "$magic" = "erofs" ]; then
-    echo "    Extracting EROFS $part.img -> $dst (preserving SELinux xattrs)..."
-    sudo fsck.erofs --extract="$dst" --xattrs --preserve --force "$img"
+    echo "    Extracting EROFS $part.img -> $dst (preserving SELinux xattrs via kernel loop mount)..."
+    sudo modprobe erofs || true
+    local mnt
+    mnt="$(mktemp -d)"
+    if sudo mount -t erofs -o ro,loop "$img" "$mnt"; then
+      sudo cp -a --preserve=all "$mnt/." "$dst/"
+      sudo umount "$mnt"
+      rmdir "$mnt"
+    else
+      rmdir "$mnt"
+      echo "    WARN: kernel erofs mount failed; falling back to fsck.erofs..."
+      sudo fsck.erofs --extract="$dst" --overwrite --preserve "$img"
+    fi
   elif [ "$magic" = "ext4" ]; then
     echo "    Extracting EXT4 $part.img -> $dst (preserving SELinux xattrs)..."
     local mnt
@@ -132,4 +143,15 @@ for part in $BASE_PARTITIONS system; do
   rm -f "$img"
 done
 
+if command -v getfattr >/dev/null 2>&1; then
+  INIT_LABEL="$(sudo getfattr --only-values -n security.selinux "$WORK_DIR/rootfs/system/system/bin/init" 2>/dev/null | tr -d '\0' || true)"
+  echo "    /system/bin/init security.selinux = '${INIT_LABEL:-MISSING}'"
+  if [ -z "$INIT_LABEL" ]; then
+    echo "ERROR: security.selinux xattr missing on /system/bin/init!" >&2
+    exit 1
+  fi
+fi
+
+sudo rm -rf "$WORK_DIR/donor_raw" "$WORK_DIR/base_raw"
+rm -f "$DONOR_ZIP" "$BASE_ZIP"
 echo "==> Partition extraction complete!"
