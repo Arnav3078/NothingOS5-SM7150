@@ -239,6 +239,83 @@ if [ "$SELINUX_MODE" = "permissive" ]; then
     sudo tee -a "$SYSEXT_CIL" >/dev/null < "$ROOT_DIR/patches/selinux/m51_sepolicy_additions.cil"
     echo "    Added setenforce allow rule to system_ext_sepolicy.cil"
   fi
+
+  # Patch /system/bin/init to pass 0 (permissive) to security_setenforce@plt so
+  # SELinux is permissive BEFORE PropertyInit() runs (fixes InitFatalReboot:
+  # avc: denied { relabelto } on vendor_fingerprint_prop on user builds).
+  INIT_BIN="$ROOTFS/system/system/bin/init"
+  if [ -f "$INIT_BIN" ] && command -v aarch64-linux-gnu-objdump >/dev/null 2>&1; then
+    echo "    Patching /system/bin/init security_setenforce -> permissive (0)..."
+    sudo python3 - "$INIT_BIN" << 'INITPY'
+import re, struct, subprocess, sys
+path = sys.argv[1]
+out = subprocess.check_output(["aarch64-linux-gnu-objdump", "-d", path], text=True, errors="ignore")
+m_plt = re.search(r"([0-9a-f]+)\s+<security_setenforce@plt>:", out)
+if not m_plt:
+    print("    WARN: security_setenforce@plt not found in init")
+    sys.exit(0)
+plt_addr = m_plt.group(1).lstrip("0")
+sec_out = subprocess.check_output(["aarch64-linux-gnu-readelf", "-SW", path], text=True)
+sections = []
+for line in sec_out.splitlines():
+    m = re.match(r"\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)", line)
+    if m:
+        addr, off, size = int(m.group(2), 16), int(m.group(3), 16), int(m.group(4), 16)
+        if addr > 0 and size > 0:
+            sections.append((addr, addr + size, off))
+def va_to_off(va):
+    for start, end, off in sections:
+        if start <= va < end:
+            return off + (va - start)
+    return None
+lines = out.splitlines()
+patches = []
+for i, line in enumerate(lines):
+    if re.search(rf"\bbl\s+(?:0x)?{plt_addr}\b", line):
+        for j in range(max(0, i - 6), i):
+            ml = re.match(r"\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+(.+)", lines[j])
+            if not ml:
+                continue
+            va = int(ml.group(1), 16)
+            insn = ml.group(3).strip()
+            mm = re.match(r"mov\s+w(\d+),\s+#0x1\b", insn)
+            if mm:
+                rd = int(mm.group(1))
+                patches.append((va, va_to_off(va), int(ml.group(2), 16), 0x2a1f03e0 | rd, f"{insn} -> mov w{rd}, wzr"))
+            mr = re.match(r"mov\s+w0,\s+w(\d+)\b", insn)
+            if mr and int(mr.group(1)) != 31:
+                patches.append((va, va_to_off(va), int(ml.group(2), 16), 0x2a1f03e0, f"{insn} -> mov w0, wzr"))
+if not patches:
+    print("    WARN: no security_setenforce arg instructions matched")
+    sys.exit(1)
+data = bytearray(open(path, "rb").read())
+for va, foff, old_w, new_w, desc in patches:
+    assert foff is not None and struct.unpack_from("<I", data, foff)[0] == old_w, f"Mismatch at 0x{foff:x}"
+    struct.pack_into("<I", data, foff, new_w)
+    print(f"      init @ 0x{va:x} (off 0x{foff:x}): {desc}")
+with open(path, "wb") as f:
+    f.write(data)
+print(f"    Patched /system/bin/init ({len(patches)} instruction(s))")
+INITPY
+    sudo chown 0:2000 "$INIT_BIN"
+    sudo chmod 755 "$INIT_BIN"
+    if command -v setfattr >/dev/null 2>&1; then
+      sudo setfattr -n security.selinux -v "u:object_r:init_exec:s0" "$INIT_BIN" 2>/dev/null || true
+    fi
+  fi
+
+  # Belt-and-suspenders early-init permissive rc (mirrors s10p_selinux.rc from ColorOS 17)
+  M51_SE_RC="$ROOTFS/system/system/etc/init/m51_selinux.rc"
+  sudo tee "$M51_SE_RC" >/dev/null << 'SERC'
+# Galaxy M51 NothingOS 5.0: keep SELinux permissive during bringup
+on early-init
+    write /sys/fs/selinux/enforce 0
+SERC
+  sudo chown 0:0 "$M51_SE_RC"
+  sudo chmod 644 "$M51_SE_RC"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$M51_SE_RC" 2>/dev/null || true
+  fi
 else
   echo "    SELINUX_MODE=enforcing: removing co17/s10p permissive early-init scripts..."
   sudo rm -f "$ROOTFS/system/system/etc/init/co17_selinux.rc" \
