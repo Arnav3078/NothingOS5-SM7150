@@ -365,6 +365,28 @@ if [ -f "$WORK_DIR/meta/los_netbpfload" ]; then
   if command -v chcon >/dev/null 2>&1; then
     sudo chcon --reference="$ROOTFS/system/system/bin/bpfloader" "$M51_NETBPF_BIN" 2>/dev/null ||       sudo chcon u:object_r:bpfloader_exec:s0 "$M51_NETBPF_BIN" 2>/dev/null || true
   fi
+  # Bypass Android V (4.19), 25Q2 (5.4), and 25Q4 (5.10) kernel-version gates on LostPrime 4.14.357
+  # so /sys/fs/bpf/netd_shared/* maps and programs load cleanly (fixes netd exit 2 -> zygote SIGKILL).
+  sudo python3 - "$M51_NETBPF_BIN" << 'BPFPY'
+import struct, sys
+path = sys.argv[1]
+d = bytearray(open(path, "rb").read())
+patches = [
+    (0xaf40, 0x54000148, 0x1400000a, "skip Android V requires kernel 4.19 (rc=5)"),
+    (0xaf74, 0x54000168, 0x1400000b, "skip Android 25Q2 requires kernel 5.4 (rc=6)"),
+    (0xafa4, 0x54000268, 0x14000013, "skip Android 25Q4 requires kernel 5.10"),
+]
+applied = 0
+for off, old, new, desc in patches:
+    if off + 4 <= len(d) and struct.unpack_from("<I", d, off)[0] == old:
+        struct.pack_into("<I", d, off, new)
+        print(f"      netbpfload_m51 @ 0x{off:x}: 0x{old:08x} -> 0x{new:08x} ({desc})")
+        applied += 1
+if applied == 0:
+    raise AssertionError("No expected kernel-version gate instructions matched in netbpfload_m51!")
+open(path, "wb").write(d)
+print(f"    Patched netbpfload_m51 ({applied} kernel-version gate(s))")
+BPFPY
   echo "    Installed /system/bin/netbpfload_m51 from LineageOS 23.2"
 fi
 
@@ -624,7 +646,7 @@ if [ -f "$NETBPF_RC" ]; then
 # Patched for Galaxy M51 (SM7150 / LostPrime 4.14.357)
 on load-bpf-programs
     write /proc/sys/kernel/kptr_restrict 1
-    exec - root root -- /system/bin/sh /system/etc/m51_bpfload.sh
+    exec u:r:shell:s0 root root -- /system/bin/sh /system/etc/m51_bpfload.sh
     mount none /system/lib64/libnetd_updatable_m51.so /apex/com.android.tethering/lib64/libnetd_updatable.so bind
     mount none /system/lib64/libservice-connectivity_m51.so /apex/com.android.tethering/lib64/libservice-connectivity.so bind
     setprop bpf.progs_loaded 1
