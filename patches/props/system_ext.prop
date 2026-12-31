@@ -7,3 +7,7 @@ persist.vendor.dpm.feature=11
 # Anti-bootloop / RescueParty guard
 persist.sys.assert.panic=false
 persist.sys.disable_rescue=true
+
+ro.product.system_ext.model=SM-M515F
+ro.product.cpu_info=Snapdragon 730G
+persist.sys.phh.fod.samsung=false

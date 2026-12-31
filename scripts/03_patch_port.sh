@@ -988,6 +988,7 @@ def patch_notifier(d: bytearray):
         dm, pos = read_uleb128(d, pos); vm, pos = read_uleb128(d, pos)
         for _ in range(sf + inf):
             _, pos = read_uleb128(d, pos); _, pos = read_uleb128(d, pos)
+        patched_cnt = 0
         for kind, count in [("direct", dm), ("virtual", vm)]:
             midx = 0
             for _ in range(count):
@@ -1085,15 +1086,17 @@ def patch_fp_npe(d: bytearray):
                 _, pos = read_uleb128(d, pos)
                 code_off, pos = read_uleb128(d, pos)
                 _, mn = rm(midx)
-                if mn == b"M3" and code_off:
+                if mn in (b"M3", b"V3") and code_off:
                     insns_sz = struct.unpack_from("<I", d, code_off + 12)[0]
                     struct.pack_into("<H", d, code_off + 16, 0x000e)
                     for k in range(1, insns_sz):
                         struct.pack_into("<H", d, code_off + 16 + k * 2, 0x0000)
-                    d[12:32] = hashlib.sha1(d[32:]).digest()
-                    struct.pack_into("<I", d, 8, zlib.adler32(d[12:]) & 0xffffffff)
-                    print(f"    Patched FingerprintSettingsFragment.M3() @ 0x{code_off:x} (insns_sz={insns_sz}) -> return-void")
-                    return True
+                    print(f"    Patched FingerprintSettingsFragment.{mn.decode()}() @ 0x{code_off:x} (insns_sz={insns_sz}) -> return-void")
+                    patched_cnt += 1
+            if patched_cnt > 0:
+                d[12:32] = hashlib.sha1(d[32:]).digest()
+                struct.pack_into("<I", d, 8, zlib.adler32(d[12:]) & 0xffffffff)
+                return True
     return False
 
 # Extract donor APK Sig Block 42 before repacking
@@ -1136,7 +1139,7 @@ if patched:
     print(f"    Preserved NothingSettings.apk APK Sig Block 42 ({len(_sig_block)} bytes)")
 else:
     os.remove(tmp_apk)
-    print("    WARN: FingerprintSettingsFragment.M3() not found in NothingSettings.apk")
+    print("    WARN: FingerprintSettingsFragment.M3()/V3() not found in NothingSettings.apk")
 SETPY
   sudo chown 0:0 "$NTSET_APK"
   sudo chmod 644 "$NTSET_APK"
@@ -1188,6 +1191,210 @@ done
 if [ -f "$ROOTFS/system/product/etc/build.prop" ]; then
   set_prop_file "$ROOTFS/system/product/etc/build.prop" "$ROOT_DIR/patches/props/product.prop"
 fi
+
+# 6.955f: Patch NTGallery.apk isNothingDevice=true (fixes "not pre-installed, please install it first")
+for NTGAL_APK in \
+  "$ROOTFS/system_ext/priv-app/NTGallery/NTGallery.apk" \
+  "$ROOTFS/system/system_ext/priv-app/NTGallery/NTGallery.apk"; do
+  if [ -f "$NTGAL_APK" ]; then
+    echo "    Patching ${NTGAL_APK#$ROOTFS} (isNothingDevice -> true)..."
+    sudo python3 - "$NTGAL_APK" << 'GALPY'
+import hashlib, os, struct, sys, zipfile, zlib
+
+src_apk = sys.argv[1]
+tmp_apk = src_apk + ".tmp"
+
+def patch_gallery_device_check(d):
+    s_sz, s_off = struct.unpack_from("<II", d, 56)
+    t_sz, t_off = struct.unpack_from("<II", d, 64)
+    m_sz, m_off = struct.unpack_from("<II", d, 88)
+    c_sz, c_off = struct.unpack_from("<II", d, 96)
+
+    def uleb(p):
+        r = s = 0
+        while True:
+            b = d[p]; p += 1
+            r |= (b & 0x7f) << s
+            if not (b & 0x80): return r, p
+            s += 7
+
+    def rs(i):
+        p = struct.unpack_from("<I", d, s_off + i * 4)[0]
+        _, p = uleb(p)
+        return d[p:d.index(b"\x00", p)]
+
+    def rt(i):
+        return rs(struct.unpack_from("<I", d, t_off + i * 4)[0])
+
+    def rm(i):
+        c, _, n = struct.unpack_from("<HHI", d, m_off + i * 8)
+        return rt(c), rs(n)
+
+    for i in range(c_sz):
+        base = c_off + i * 32
+        cidx = struct.unpack_from("<I", d, base)[0]
+        if rt(cidx) != b"Lcom/nothing/gallery/g;":
+            continue
+        cd = struct.unpack_from("<I", d, base + 24)[0]
+        if not cd:
+            continue
+        p = cd
+        sf, p = uleb(p); inf, p = uleb(p); dm, p = uleb(p); vm, p = uleb(p)
+        for _ in range(sf + inf):
+            _, p = uleb(p); _, p = uleb(p)
+        midx = 0
+        for _ in range(dm):
+            diff, p = uleb(p); midx += diff
+            _, p = uleb(p); co, p = uleb(p)
+            _, mn = rm(midx)
+            if mn == b"<init>" and co:
+                insns_sz = struct.unpack_from("<I", d, co + 12)[0]
+                ws = struct.unpack_from(f"<{insns_sz}H", d, co + 16)
+                # Pattern: const/4 v0, #1 (0x1012); goto +2 (0x0228); const/4 v0, #0 (0x0012); iput-boolean v0, v3, isNothingDevice (0x305c)
+                for j in range(len(ws) - 4):
+                    if ws[j] == 0x1012 and ws[j+1] == 0x0228 and ws[j+2] == 0x0012 and ws[j+3] == 0x305c:
+                        struct.pack_into("<H", d, co + 16 + (j + 2) * 2, 0x1012)
+                        d[12:32] = hashlib.sha1(d[32:]).digest()
+                        struct.pack_into("<I", d, 8, zlib.adler32(d[12:]) & 0xffffffff)
+                        print(f"    Patched NTGallery g.<init> isNothingDevice @ 0x{co + 16 + (j + 2) * 2:x} (0x0012 -> 0x1012)")
+                        return True
+    return False
+
+with open(src_apk, "rb") as _df:
+    _donor = _df.read()
+_deocd = _donor.rfind(b"PK\x05\x06")
+assert _deocd != -1, "Missing EOCD in NTGallery.apk"
+_, _dcd_off = struct.unpack_from("<II", _donor, _deocd + 12)
+assert _donor[_dcd_off - 16 : _dcd_off] == b"APK Sig Block 42", "Missing APK Sig Block 42 in NTGallery.apk"
+_dblk_sz = struct.unpack_from("<Q", _donor, _dcd_off - 24)[0]
+_sig_block = _donor[_dcd_off - 8 - _dblk_sz : _dcd_off]
+
+patched = False
+with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(tmp_apk, "w") as zout:
+    for zi in zin.infolist():
+        data = zin.read(zi.filename)
+        if not patched and zi.filename.endswith(".dex") and b"Lcom/nothing/gallery/g;" in data:
+            buf = bytearray(data)
+            if patch_gallery_device_check(buf):
+                data = bytes(buf)
+                patched = True
+        if zi.filename.endswith(".so") and zi.compress_type == 0:
+            hdr_end = zout.fp.tell() + 30 + len(zi.filename.encode("utf-8"))
+            pad = (16384 - (hdr_end % 16384)) % 16384
+            if pad:
+                zi.extra = b"\x00" * pad
+        zout.writestr(zi, data)
+
+if patched:
+    with open(tmp_apk, "rb") as _pf:
+        _pb = bytearray(_pf.read())
+    _peocd = _pb.rfind(b"PK\x05\x06")
+    _, _pcd_off = struct.unpack_from("<II", _pb, _peocd + 12)
+    struct.pack_into("<I", _pb, _peocd + 16, _pcd_off + len(_sig_block))
+    with open(tmp_apk, "wb") as _of:
+        _of.write(_pb[:_pcd_off])
+        _of.write(_sig_block)
+        _of.write(_pb[_pcd_off:])
+    os.replace(tmp_apk, src_apk)
+    print(f"    Preserved NTGallery.apk APK Sig Block 42 ({len(_sig_block)} bytes)")
+else:
+    os.remove(tmp_apk)
+    print("    WARN: NTGallery g.<init> isNothingDevice pattern not found")
+GALPY
+    sudo chown 0:0 "$NTGAL_APK"
+    sudo chmod 644 "$NTGAL_APK"
+    if command -v setfattr >/dev/null 2>&1; then
+      sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$NTGAL_APK" 2>/dev/null || true
+    fi
+    sudo rm -rf "$(dirname "$NTGAL_APK")/oat" 2>/dev/null || true
+  fi
+done
+
+# 6.955g: Fix Phh-Treble rw-system.sh forcing optical FOD & wiping M51 /vendor/overlay
+RW_SYS="$ROOTFS/system/system/bin/rw-system.sh"
+if [ -f "$RW_SYS" ]; then
+  sudo python3 - "$RW_SYS" << 'RWPY'
+import sys
+path = sys.argv[1]
+txt = open(path, "r", encoding="utf-8", errors="ignore").read()
+repls = [
+    ("setprop persist.sys.phh.fod.samsung true", "setprop persist.sys.phh.fod.samsung false"),
+    ('mount -o bind /system/mystic/vo /vendor/overlay || true', '# disabled for M51: mount -o bind /system/mystic/vo /vendor/overlay || true'),
+    ('mount -o bind /mnt/phh/empty_dir "/vendor/overlay" || true', '# disabled for M51: mount -o bind /mnt/phh/empty_dir "/vendor/overlay" || true'),
+    ('mount -o bind /system/phh/empty /vendor/overlay', '# disabled for M51: mount -o bind /system/phh/empty /vendor/overlay'),
+]
+changed = 0
+for old, new in repls:
+    if old in txt and f"# disabled for M51: {old}" not in txt:
+        txt = txt.replace(old, new)
+        changed += 1
+if changed:
+    open(path, "w", encoding="utf-8", newline="\n").write(txt)
+print(f"    Patched rw-system.sh ({changed} M51 FOD/overlay fix(es))")
+RWPY
+  sudo chmod 755 "$RW_SYS"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$RW_SYS" 2>/dev/null || true
+  fi
+fi
+
+# 6.955h: Add M51 boot defaults script (disable QS blur lag, enforce RAM Plus off, FOD off)
+M51_DEF_SH="$ROOTFS/system/system/bin/m51_defaults.sh"
+M51_DEF_RC="$ROOTFS/system/system/etc/init/m51_defaults.rc"
+sudo tee "$M51_DEF_SH" >/dev/null << 'DEFSH'
+#!/system/bin/sh
+# Galaxy M51 NothingOS 5.0 runtime defaults (overrides stale /data/property values)
+setprop persist.sys.zramwriteback_enable false
+setprop persist.sys.zram_force_writeback false
+setprop persist.sys.zramwriteback_size 0
+setprop persist.sys.phh.fod.samsung false
+setprop persist.sys.sf.disable_blurs 1
+settings put global disable_window_blurs 1
+DEFSH
+sudo chown 0:2000 "$M51_DEF_SH"
+sudo chmod 755 "$M51_DEF_SH"
+sudo tee "$M51_DEF_RC" >/dev/null << 'DEFRC'
+on property:sys.boot_completed=1
+    exec u:r:shell:s0 root root -- /system/bin/m51_defaults.sh
+DEFRC
+sudo chown 0:0 "$M51_DEF_RC"
+sudo chmod 644 "$M51_DEF_RC"
+if command -v setfattr >/dev/null 2>&1; then
+  sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$M51_DEF_SH" "$M51_DEF_RC" 2>/dev/null || true
+fi
+echo "    Installed /system/bin/m51_defaults.sh + /system/etc/init/m51_defaults.rc"
+
+# 6.955i: Strip dead android.hardware.biometrics.face HAL from vendor VINTF manifest
+#         (eliminates repeating 1-second IVirtualHal/virtual binder stall loop in system_server)
+V_MANIFEST="$ROOTFS/vendor/etc/vintf/manifest.xml"
+if [ -f "$V_MANIFEST" ]; then
+  sudo python3 - "$V_MANIFEST" << 'VMPY'
+import re, sys
+path = sys.argv[1]
+txt = open(path, "r", encoding="utf-8", errors="ignore").read()
+new_txt, n = re.subn(
+    r'\s*<hal format="hidl">\s*<name>android\.hardware\.biometrics\.face</name>.*?</hal>',
+    '',
+    txt,
+    flags=re.S,
+)
+if n:
+    open(path, "w", encoding="utf-8", newline="\n").write(new_txt)
+    print(f"    Removed {n} dead android.hardware.biometrics.face entry from vendor manifest.xml")
+else:
+    print("    No dead android.hardware.biometrics.face entry found in vendor manifest.xml")
+VMPY
+fi
+
+# 6.955j: Fix odm model + ensure build.prop files are world-readable (0644)
+if [ -f "$ROOTFS/odm/etc/build.prop" ]; then
+  set_single_prop "$ROOTFS/odm/etc/build.prop" "ro.product.odm.model" "SM-M515F"
+fi
+for BP in "$SYS_PROP" "$SYSEXT_PROP" "$PROD_PROP" "$VEND_PROP" "$ROOTFS/system/product/etc/build.prop" "$ROOTFS/system/system_ext/etc/build.prop" "$ROOTFS/odm/etc/build.prop"; do
+  if [ -f "$BP" ]; then
+    sudo chmod 644 "$BP"
+  fi
+done
 
 echo "==> [6.96/7] Patching vendor composer@2.4-service to skip unknown Android 17 commands (0x8000000)..."
 COMP_BIN="$ROOTFS/vendor/bin/hw/android.hardware.graphics.composer@2.4-service"
