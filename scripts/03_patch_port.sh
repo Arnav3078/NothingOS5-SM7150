@@ -251,67 +251,37 @@ import re, struct, subprocess, sys
 path = sys.argv[1]
 data = bytearray(open(path, "rb").read())
 
-# Find security_setenforce@plt virtual address (works across all binutils versions)
-plt_va = None
-out = subprocess.check_output(["aarch64-linux-gnu-objdump", "-d", path], text=True, errors="ignore")
+# Stub out security_setenforce@plt -> `mov w0, wzr; ret` (return 0, no-op).
+# The kernel boots with enforcing=0 (permissive); preventing init from calling
+# security_setenforce(1) guarantees SELinux stays permissive from the very first
+# instruction of second-stage init (including PropertyInit()).
+out = subprocess.check_output(["aarch64-linux-gnu-objdump", "-d", "--section=.plt", path], text=True, errors="ignore")
 m_plt = re.search(r"([0-9a-f]+)\s+<security_setenforce@plt>:", out)
-if m_plt:
-    plt_va = int(m_plt.group(1), 16)
-else:
-    # Fallback: search dynamic symbol relocations
-    ro = subprocess.check_output(["aarch64-linux-gnu-objdump", "-d", "--section=.plt", path], text=True, errors="ignore")
-    m_plt = re.search(r"([0-9a-f]+)\s+<security_setenforce@plt>:", ro)
-    if m_plt:
-        plt_va = int(m_plt.group(1), 16)
-
-if plt_va is None:
+if not m_plt:
+    out = subprocess.check_output(["aarch64-linux-gnu-objdump", "-d", path], text=True, errors="ignore")
+    m_plt = re.search(r"([0-9a-f]+)\s+<security_setenforce@plt>:", out)
+if not m_plt:
     print("    WARN: security_setenforce@plt not found in init")
     sys.exit(0)
+plt_va = int(m_plt.group(1), 16)
 
-# Locate .text section
 sec_out = subprocess.check_output(["aarch64-linux-gnu-readelf", "-SW", path], text=True)
-text_va = text_off = text_sz = None
+plt_off = None
 for line in sec_out.splitlines():
-    m = re.match(r"\s*\[\s*\d+\]\s+\.text\s+\S+\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)", line)
+    m = re.match(r"\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)", line)
     if m:
-        text_va, text_off, text_sz = int(m.group(1), 16), int(m.group(2), 16), int(m.group(3), 16)
-        break
-assert text_va is not None, ".text section not found in init"
+        addr, off, size = int(m.group(2), 16), int(m.group(3), 16), int(m.group(4), 16)
+        if addr > 0 and size > 0 and addr <= plt_va < addr + size:
+            plt_off = off + (plt_va - addr)
+            break
+assert plt_off is not None, f"Could not map plt_va=0x{plt_va:x} to file offset"
 
-# Pure AArch64 machine-code scan for BL -> security_setenforce@plt
-patches = []
-for rel in range(0, text_sz - 3, 4):
-    foff = text_off + rel
-    w = struct.unpack_from("<I", data, foff)[0]
-    if (w & 0xfc000000) == 0x94000000:
-        imm26 = w & 0x03ffffff
-        if imm26 & 0x02000000:
-            imm26 -= 0x04000000
-        va = text_va + rel
-        if va + (imm26 << 2) == plt_va:
-            for back in range(6, 0, -1):
-                p_off = foff - back * 4
-                if p_off < text_off:
-                    continue
-                pw = struct.unpack_from("<I", data, p_off)[0]
-                if (pw & 0xffffffe0) == 0x52800020:  # MOV Wd, #1
-                    rd = pw & 0x1f
-                    patches.append((va - back * 4, p_off, pw, 0x2a1f03e0 | rd, f"MOV w{rd}, #1 -> MOV w{rd}, wzr"))
-                elif (pw & 0xffe0ffff) == 0x2a0003e0:  # MOV W0, Wn
-                    rn = (pw >> 16) & 0x1f
-                    if rn != 31:
-                        patches.append((va - back * 4, p_off, pw, 0x2a1f03e0, f"MOV w0, w{rn} -> MOV w0, wzr"))
-
-if not patches:
-    print(f"    WARN: no BL -> security_setenforce@plt (0x{plt_va:x}) arg instructions matched")
-    sys.exit(1)
-
-for va, foff, old_w, new_w, desc in patches:
-    struct.pack_into("<I", data, foff, new_w)
-    print(f"      init @ 0x{va:x} (off 0x{foff:x}): 0x{old_w:08x} -> 0x{new_w:08x} ({desc})")
+old_w0, old_w1 = struct.unpack_from("<II", data, plt_off)
+# AArch64: mov w0, wzr (0x2a1f03e0); ret (0xd65f03c0)
+struct.pack_into("<II", data, plt_off, 0x2a1f03e0, 0xd65f03c0)
 with open(path, "wb") as f:
     f.write(data)
-print(f"    Patched /system/bin/init ({len(patches)} instruction(s))")
+print(f"    Stubbed security_setenforce@plt @ va=0x{plt_va:x} (off=0x{plt_off:x}): 0x{old_w0:08x},0x{old_w1:08x} -> mov w0, wzr; ret")
 INITPY
     sudo chown 0:2000 "$INIT_BIN"
     sudo chmod 755 "$INIT_BIN"
