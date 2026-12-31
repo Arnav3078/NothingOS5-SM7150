@@ -941,6 +941,206 @@ HWCPY
 fi
 
 
+echo "==> [6.955/7] Patching NothingOS 5.0 USB haptic soft-reboot (services.jar) & Fingerprint Settings NPE (NothingSettings.apk)..."
+
+# 6.955a: Patch com.android.server.power.Notifier$5.run() -> return-void in services.jar
+# Fixes system_server soft-reboot on USB/charger plug-in:
+#   IllegalArgumentException: Wrong parameter {string: } is null!
+#   at com.sysaac.haptic.AACHapticUtils.playHaptic -> Notifier$5.run
+SERVICES_JAR="$ROOTFS/system/system/framework/services.jar"
+if [ -f "$SERVICES_JAR" ]; then
+  sudo python3 - "$SERVICES_JAR" << 'NTFYPY'
+import hashlib, os, struct, sys, zipfile, zlib
+
+jar_path = sys.argv[1]
+tmp_path = jar_path + ".m51ntf"
+
+def read_uleb128(d, pos):
+    res = shift = 0
+    while True:
+        b = d[pos]; pos += 1
+        res |= (b & 0x7f) << shift
+        if not (b & 0x80): return res, pos
+        shift += 7
+
+def patch_notifier(d: bytearray):
+    ssz, soff = struct.unpack_from("<II", d, 56)
+    tsz, toff = struct.unpack_from("<II", d, 64)
+    msz, moff = struct.unpack_from("<II", d, 88)
+    csz, coff = struct.unpack_from("<II", d, 96)
+    def rs(i):
+        off = struct.unpack_from("<I", d, soff + i * 4)[0]
+        while d[off] & 0x80: off += 1
+        off += 1
+        return d[off:d.index(b"\x00", off)]
+    def rt(i): return rs(struct.unpack_from("<I", d, toff + i * 4)[0])
+    def rm(i):
+        ci, _, ni = struct.unpack_from("<HHI", d, moff + i * 8)
+        return rt(ci), rs(ni)
+    for i in range(csz):
+        cidx, _, _, _, _, _, cdata_off, _ = struct.unpack_from("<IIIIIIII", d, coff + i * 32)
+        if rt(cidx) != b"Lcom/android/server/power/Notifier$5;" or not cdata_off:
+            continue
+        pos = cdata_off
+        sf, pos = read_uleb128(d, pos); inf, pos = read_uleb128(d, pos)
+        dm, pos = read_uleb128(d, pos); vm, pos = read_uleb128(d, pos)
+        for _ in range(sf + inf):
+            _, pos = read_uleb128(d, pos); _, pos = read_uleb128(d, pos)
+        for kind, count in [("direct", dm), ("virtual", vm)]:
+            midx = 0
+            for _ in range(count):
+                diff, pos = read_uleb128(d, pos); midx += diff
+                _, pos = read_uleb128(d, pos)
+                code_off, pos = read_uleb128(d, pos)
+                _, mn = rm(midx)
+                if mn == b"run" and code_off:
+                    insns_sz = struct.unpack_from("<I", d, code_off + 12)[0]
+                    # return-void (0x000e) + 0x0000 nop padding
+                    struct.pack_into("<H", d, code_off + 16, 0x000e)
+                    for k in range(1, insns_sz):
+                        struct.pack_into("<H", d, code_off + 16 + k * 2, 0x0000)
+                    d[12:32] = hashlib.sha1(d[32:]).digest()
+                    struct.pack_into("<I", d, 8, zlib.adler32(d[12:]) & 0xffffffff)
+                    print(f"    Patched Notifier$5.run() @ 0x{code_off:x} (insns_sz={insns_sz}) -> return-void")
+                    return True
+    return False
+
+patched = False
+with zipfile.ZipFile(jar_path, "r") as zin, zipfile.ZipFile(tmp_path, "w") as zout:
+    for zi in zin.infolist():
+        data = zin.read(zi.filename)
+        if not patched and zi.filename.endswith(".dex") and b"Lcom/android/server/power/Notifier$5;" in data:
+            buf = bytearray(data)
+            if patch_notifier(buf):
+                data = bytes(buf)
+                patched = True
+        zout.writestr(zi, data)
+if patched:
+    os.replace(tmp_path, jar_path)
+else:
+    os.remove(tmp_path)
+    print("    WARN: Notifier$5.run() not found in services.jar")
+NTFYPY
+  sudo chown 0:0 "$SERVICES_JAR"
+  sudo chmod 644 "$SERVICES_JAR"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$SERVICES_JAR" 2>/dev/null || true
+  fi
+  sudo rm -f "$ROOTFS/system/system/framework/oat/arm64/services."* 2>/dev/null || true
+fi
+
+# 6.955b: Patch FingerprintSettings$FingerprintSettingsFragment.M3() -> return-void in NothingSettings.apk
+# Fixes Settings crash when opening Fingerprint on M51 side capacitive sensor:
+#   NullPointerException: FingerprintSettingsRequireScreenOnToAuthPreferenceController.isChecked() on null
+# Preserves original APK Sig Block 42 (appId=1000 / platform signature).
+NTSET_APK="$ROOTFS/system_ext/priv-app/NothingSettings/NothingSettings.apk"
+if [ -f "$NTSET_APK" ]; then
+  sudo python3 - "$NTSET_APK" << 'SETPY'
+import hashlib, os, struct, sys, zipfile, zlib
+
+src_apk = sys.argv[1]
+tmp_apk = src_apk + ".m51tmp"
+
+def read_uleb128(d, pos):
+    res = shift = 0
+    while True:
+        b = d[pos]; pos += 1
+        res |= (b & 0x7f) << shift
+        if not (b & 0x80): return res, pos
+        shift += 7
+
+def patch_fp_npe(d: bytearray):
+    ssz, soff = struct.unpack_from("<II", d, 56)
+    tsz, toff = struct.unpack_from("<II", d, 64)
+    msz, moff = struct.unpack_from("<II", d, 88)
+    csz, coff = struct.unpack_from("<II", d, 96)
+    def rs(i):
+        off = struct.unpack_from("<I", d, soff + i * 4)[0]
+        while d[off] & 0x80: off += 1
+        off += 1
+        return d[off:d.index(b"\x00", off)]
+    def rt(i): return rs(struct.unpack_from("<I", d, toff + i * 4)[0])
+    def rm(i):
+        ci, _, ni = struct.unpack_from("<HHI", d, moff + i * 8)
+        return rt(ci), rs(ni)
+    target = b"Lcom/android/settings/biometrics/fingerprint/FingerprintSettings$FingerprintSettingsFragment;"
+    for i in range(csz):
+        cidx, _, _, _, _, _, cdata_off, _ = struct.unpack_from("<IIIIIIII", d, coff + i * 32)
+        if rt(cidx) != target or not cdata_off:
+            continue
+        pos = cdata_off
+        sf, pos = read_uleb128(d, pos); inf, pos = read_uleb128(d, pos)
+        dm, pos = read_uleb128(d, pos); vm, pos = read_uleb128(d, pos)
+        for _ in range(sf + inf):
+            _, pos = read_uleb128(d, pos); _, pos = read_uleb128(d, pos)
+        for kind, count in [("direct", dm), ("virtual", vm)]:
+            midx = 0
+            for _ in range(count):
+                diff, pos = read_uleb128(d, pos); midx += diff
+                _, pos = read_uleb128(d, pos)
+                code_off, pos = read_uleb128(d, pos)
+                _, mn = rm(midx)
+                if mn == b"M3" and code_off:
+                    insns_sz = struct.unpack_from("<I", d, code_off + 12)[0]
+                    struct.pack_into("<H", d, code_off + 16, 0x000e)
+                    for k in range(1, insns_sz):
+                        struct.pack_into("<H", d, code_off + 16 + k * 2, 0x0000)
+                    d[12:32] = hashlib.sha1(d[32:]).digest()
+                    struct.pack_into("<I", d, 8, zlib.adler32(d[12:]) & 0xffffffff)
+                    print(f"    Patched FingerprintSettingsFragment.M3() @ 0x{code_off:x} (insns_sz={insns_sz}) -> return-void")
+                    return True
+    return False
+
+# Extract donor APK Sig Block 42 before repacking
+with open(src_apk, "rb") as _df:
+    _donor = _df.read()
+_deocd = _donor.rfind(b"PK\x05\x06")
+assert _deocd != -1, "Missing EOCD in NothingSettings.apk"
+_, _dcd_off = struct.unpack_from("<II", _donor, _deocd + 12)
+assert _donor[_dcd_off - 16 : _dcd_off] == b"APK Sig Block 42", "Missing APK Sig Block 42 in NothingSettings.apk"
+_dblk_sz = struct.unpack_from("<Q", _donor, _dcd_off - 24)[0]
+_sig_block = _donor[_dcd_off - 8 - _dblk_sz : _dcd_off]
+
+patched = False
+with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(tmp_apk, "w") as zout:
+    for zi in zin.infolist():
+        data = zin.read(zi.filename)
+        if not patched and zi.filename.endswith(".dex") and b"FingerprintSettings$FingerprintSettingsFragment;" in data:
+            buf = bytearray(data)
+            if patch_fp_npe(buf):
+                data = bytes(buf)
+                patched = True
+        if zi.filename.endswith(".so") and zi.compress_type == 0:
+            hdr_end = zout.fp.tell() + 30 + len(zi.filename.encode("utf-8"))
+            pad = (16384 - (hdr_end % 16384)) % 16384
+            if pad:
+                zi.extra = b"\x00" * pad
+        zout.writestr(zi, data)
+
+if patched:
+    with open(tmp_apk, "rb") as _pf:
+        _pb = bytearray(_pf.read())
+    _peocd = _pb.rfind(b"PK\x05\x06")
+    _, _pcd_off = struct.unpack_from("<II", _pb, _peocd + 12)
+    struct.pack_into("<I", _pb, _peocd + 16, _pcd_off + len(_sig_block))
+    with open(tmp_apk, "wb") as _of:
+        _of.write(_pb[:_pcd_off])
+        _of.write(_sig_block)
+        _of.write(_pb[_pcd_off:])
+    os.replace(tmp_apk, src_apk)
+    print(f"    Preserved NothingSettings.apk APK Sig Block 42 ({len(_sig_block)} bytes)")
+else:
+    os.remove(tmp_apk)
+    print("    WARN: FingerprintSettingsFragment.M3() not found in NothingSettings.apk")
+SETPY
+  sudo chown 0:0 "$NTSET_APK"
+  sudo chmod 644 "$NTSET_APK"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$NTSET_APK" 2>/dev/null || true
+  fi
+  sudo rm -rf "$ROOTFS/system_ext/priv-app/NothingSettings/oat" 2>/dev/null || true
+fi
+
 echo "==> [6.96/7] Patching vendor composer@2.4-service to skip unknown Android 17 commands (0x8000000)..."
 COMP_BIN="$ROOTFS/vendor/bin/hw/android.hardware.graphics.composer@2.4-service"
 if [ -f "$COMP_BIN" ]; then

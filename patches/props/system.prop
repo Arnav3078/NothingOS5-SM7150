@@ -18,3 +18,14 @@ net.bt.name=Galaxy M51
 
 # Avoid IMS retry loops on non-VoLTE cross-vendor port
 persist.dbg.wfc_avail_ovr=0
+
+# About Phone identity & maintainer
+ro.product.brand_device_name=Galaxy M51
+ro.product.model=SM-M515F
+ro.product.device=m51
+ro.product.manufacturer=samsung
+ro.product.brand=samsung
+ro.build.display.id=NothingOS 5.0 | Arnav3078
+ro.nothing.version.id=5.0
+ro.soc.manufacturer=Qualcomm
+ro.soc.model=SM7150
