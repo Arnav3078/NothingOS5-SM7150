@@ -988,7 +988,6 @@ def patch_notifier(d: bytearray):
         dm, pos = read_uleb128(d, pos); vm, pos = read_uleb128(d, pos)
         for _ in range(sf + inf):
             _, pos = read_uleb128(d, pos); _, pos = read_uleb128(d, pos)
-        patched_cnt = 0
         for kind, count in [("direct", dm), ("virtual", vm)]:
             midx = 0
             for _ in range(count):
@@ -1079,6 +1078,7 @@ def patch_fp_npe(d: bytearray):
         dm, pos = read_uleb128(d, pos); vm, pos = read_uleb128(d, pos)
         for _ in range(sf + inf):
             _, pos = read_uleb128(d, pos); _, pos = read_uleb128(d, pos)
+        patched_cnt = 0
         for kind, count in [("direct", dm), ("virtual", vm)]:
             midx = 0
             for _ in range(count):
