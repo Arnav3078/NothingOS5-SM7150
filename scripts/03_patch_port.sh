@@ -326,6 +326,33 @@ else
 fi
 
 
+echo "==> [6.4/7] Uncompressing compressed APEXes (fixes apexd-bootstrap mount failure)..."
+UNCOMP_COUNT=0
+for apex_dir in "$ROOTFS/system/system/apex" "$ROOTFS/system_ext/apex" "$ROOTFS/product/apex"; do
+  [ -d "$apex_dir" ] || continue
+  while IFS= read -r -d '' f; do
+    if sudo unzip -l "$f" 2>/dev/null | awk '{print $4}' | grep -qx "original_apex"; then
+      base="$(basename "$f")"
+      out_name="$base"
+      out_name="${out_name%_compressed.apex}.apex"
+      out_name="${out_name%.capex}.apex"
+      out_path="$apex_dir/$out_name"
+      ATMP="$(mktemp -d)"
+      sudo unzip -oq "$f" original_apex -d "$ATMP"
+      sudo rm -f "$f"
+      sudo mv -f "$ATMP/original_apex" "$out_path"
+      sudo rmdir "$ATMP"
+      sudo chown 0:0 "$out_path"
+      sudo chmod 644 "$out_path"
+      if command -v setfattr >/dev/null 2>&1; then
+        sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$out_path" 2>/dev/null || true
+      fi
+      UNCOMP_COUNT=$((UNCOMP_COUNT + 1))
+    fi
+  done < <(sudo find "$apex_dir" -maxdepth 1 -type f \( -name "*.apex" -o -name "*.capex" \) -print0)
+done
+echo "    Uncompressed $UNCOMP_COUNT APEX package(s) -> flat .apex"
+
 echo "==> [6.5/7] Patching netbpfload for Linux 4.14.357 LostPrime kernel..."
 NETBPF_RC="$ROOTFS/system/system/etc/init/netbpfload.rc"
 M51_BPF_SH="$ROOTFS/system/system/etc/m51_bpfload.sh"
@@ -891,6 +918,31 @@ HWCPY
   fi
 fi
 
+
+echo "==> [6.96/7] Patching vendor composer@2.4-service to skip unknown Android 17 commands (0x8000000)..."
+COMP_BIN="$ROOTFS/vendor/bin/hw/android.hardware.graphics.composer@2.4-service"
+if [ -f "$COMP_BIN" ]; then
+  sudo python3 - "$COMP_BIN" << 'CMPY'
+import struct, sys
+
+path = sys.argv[1]
+d = bytearray(open(path, "rb").read())
+# At 0x18d88: tbz w0, #0, 0x18e6c (0x36000720) aborts the frame command queue on unknown cmd 0x8000000.
+# Replace with nop (0xd503201f) so the loop advances past payload and processes the next command cleanly.
+off = 0x18d88
+if off + 4 <= len(d) and struct.unpack_from("<I", d, off)[0] == 0x36000720:
+    struct.pack_into("<I", d, off, 0xd503201f)
+    print(f"    Patched composer@2.4-service unknown-cmd abort @ {hex(off)} -> nop")
+else:
+    raise AssertionError(f"Unexpected insn at {hex(off)}: {hex(struct.unpack_from('<I', d, off)[0])}")
+open(path, "wb").write(d)
+CMPY
+  sudo chown 0:2000 "$COMP_BIN"
+  sudo chmod 755 "$COMP_BIN"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:hal_graphics_composer_default_exec:s0" "$COMP_BIN" 2>/dev/null || true
+  fi
+fi
 
 echo "==> [7/7] Verifying zygote64 & key anti-bootloop properties..."
 if sudo grep -q "^ro.zygote=zygote64_32" "$VEND_PROP"; then
