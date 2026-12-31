@@ -251,37 +251,54 @@ import re, struct, subprocess, sys
 path = sys.argv[1]
 data = bytearray(open(path, "rb").read())
 
-# Stub out security_setenforce@plt -> `mov w0, wzr; ret` (return 0, no-op).
-# The kernel boots with enforcing=0 (permissive); preventing init from calling
-# security_setenforce(1) guarantees SELinux stays permissive from the very first
-# instruction of second-stage init (including PropertyInit()).
-out = subprocess.check_output(["aarch64-linux-gnu-objdump", "-d", "--section=.plt", path], text=True, errors="ignore")
-m_plt = re.search(r"([0-9a-f]+)\s+<security_setenforce@plt>:", out)
-if not m_plt:
-    out = subprocess.check_output(["aarch64-linux-gnu-objdump", "-d", path], text=True, errors="ignore")
-    m_plt = re.search(r"([0-9a-f]+)\s+<security_setenforce@plt>:", out)
-if not m_plt:
-    print("    WARN: security_setenforce@plt not found in init")
-    sys.exit(0)
-plt_va = int(m_plt.group(1), 16)
+# Resolve security_setenforce@plt directly from ELF R_AARCH64_JUMP_SLOT relocation
+# (avoids binutils 2.42 objdump synthetic PLT symbol bug on Android lld 24-byte stubs).
+rel_out = subprocess.check_output(["aarch64-linux-gnu-readelf", "-rW", path], text=True)
+got_va = None
+for line in rel_out.splitlines():
+    if "R_AARCH64_JUMP_SLOT" in line and "security_setenforce" in line:
+        got_va = int(line.split()[0], 16)
+        break
+assert got_va is not None, "security_setenforce R_AARCH64_JUMP_SLOT not found in init"
+got_page = got_va & ~0xfff
+got_lo = got_va & 0xfff
 
 sec_out = subprocess.check_output(["aarch64-linux-gnu-readelf", "-SW", path], text=True)
-plt_off = None
+plt_va = plt_off = plt_sz = None
 for line in sec_out.splitlines():
-    m = re.match(r"\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)", line)
+    m = re.match(r"\s*\[\s*\d+\]\s+\.plt\s+\S+\s+([0-9a-f]+)\s+([0-9a-f]+)\s+([0-9a-f]+)", line)
     if m:
-        addr, off, size = int(m.group(2), 16), int(m.group(3), 16), int(m.group(4), 16)
-        if addr > 0 and size > 0 and addr <= plt_va < addr + size:
-            plt_off = off + (plt_va - addr)
-            break
-assert plt_off is not None, f"Could not map plt_va=0x{plt_va:x} to file offset"
+        plt_va, plt_off, plt_sz = int(m.group(1), 16), int(m.group(2), 16), int(m.group(3), 16)
+        break
+assert plt_va is not None, ".plt section not found in init"
 
-old_w0, old_w1 = struct.unpack_from("<II", data, plt_off)
+expected_ldr = 0xf9400211 | ((got_lo >> 3) << 10)
+expected_add = 0x91000210 | (got_lo << 10)
+matches = []
+for rel in range(0, plt_sz - 15, 4):
+    foff = plt_off + rel
+    w0, w1, w2, w3 = struct.unpack_from("<4I", data, foff)
+    if (w0 & 0x9f00001f) != 0x90000010:
+        continue
+    if w1 != expected_ldr or w2 != expected_add or w3 != 0xd61f0220:
+        continue
+    immlo = (w0 >> 29) & 0x3
+    immhi = (w0 >> 5) & 0x7ffff
+    imm = (immhi << 2) | immlo
+    if imm & (1 << 20):
+        imm -= (1 << 21)
+    pc = plt_va + rel
+    target_page = (pc & ~0xfff) + (imm << 12)
+    if target_page == got_page:
+        matches.append((pc, foff, w0, w1))
+
+assert len(matches) == 1, f"Expected 1 PLT stub for security_setenforce (got_va=0x{got_va:x}), got {matches}"
+pc, foff, old_w0, old_w1 = matches[0]
 # AArch64: mov w0, wzr (0x2a1f03e0); ret (0xd65f03c0)
-struct.pack_into("<II", data, plt_off, 0x2a1f03e0, 0xd65f03c0)
+struct.pack_into("<II", data, foff, 0x2a1f03e0, 0xd65f03c0)
 with open(path, "wb") as f:
     f.write(data)
-print(f"    Stubbed security_setenforce@plt @ va=0x{plt_va:x} (off=0x{plt_off:x}): 0x{old_w0:08x},0x{old_w1:08x} -> mov w0, wzr; ret")
+print(f"    Stubbed security_setenforce@plt (got=0x{got_va:x}) @ va=0x{pc:x} (off=0x{foff:x}): 0x{old_w0:08x},0x{old_w1:08x} -> mov w0, wzr; ret")
 INITPY
     sudo chown 0:2000 "$INIT_BIN"
     sudo chmod 755 "$INIT_BIN"
