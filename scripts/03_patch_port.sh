@@ -653,6 +653,61 @@ if [ -f "$LMKD_RC" ]; then
   echo "    Removed 'critical' from /system/etc/init/lmkd.rc (prevents reboot-to-bootloader on bringup)"
 fi
 
+echo "==> [6.85/7] Bypassing odsign (missing libstatspull.so hangs post-fs-data & zygote-start)..."
+INIT_RC="$ROOTFS/system/system/etc/init/hw/init.rc"
+if [ -f "$INIT_RC" ]; then
+  sudo python3 - "$INIT_RC" << 'ODPY'
+import sys
+path = sys.argv[1]
+txt = open(path, "r", encoding="utf-8", errors="ignore").read()
+orig = txt
+txt = txt.replace(
+    "    start odsign\n",
+    "    # M51 NothingOS 5.0: odsign fails to link (libstatspull.so in statsd apex)\n"
+    "    setprop odsign.key.done 1\n"
+    "    setprop odsign.verification.done 1\n"
+    "    setprop odsign.verification.success 1\n",
+)
+txt = txt.replace(
+    "    wait_for_prop odsign.key.done 1\n",
+    "    setprop odsign.key.done 1\n",
+)
+txt = txt.replace(
+    "    wait_for_prop odsign.verification.done 1\n",
+    "    setprop odsign.verification.done 1\n",
+)
+if txt != orig:
+    open(path, "w", encoding="utf-8", newline="\n").write(txt)
+    print("    Patched init.rc: bypassed odsign and set odsign.{key,verification}.done=1")
+else:
+    print("    WARN: no odsign lines replaced in init.rc")
+ODPY
+  sudo chown 0:0 "$INIT_RC"
+  sudo chmod 644 "$INIT_RC"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$INIT_RC" 2>/dev/null || true
+  fi
+fi
+
+ODSIGN_RC="$ROOTFS/system/system/etc/init/odsign.rc"
+if [ -f "$ODSIGN_RC" ]; then
+  sudo tee "$ODSIGN_RC" >/dev/null << 'ODRC'
+# M51 NothingOS 5.0: disabled because /system/bin/odsign lacks libstatspull.so on qssi_64
+service odsign /system/bin/true
+    class core
+    user root
+    group system
+    oneshot
+    disabled
+ODRC
+  sudo chown 0:0 "$ODSIGN_RC"
+  sudo chmod 644 "$ODSIGN_RC"
+  if command -v setfattr >/dev/null 2>&1; then
+    sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$ODSIGN_RC" 2>/dev/null || true
+  fi
+  echo "    Disabled odsign service in /system/etc/init/odsign.rc"
+fi
+
 echo "==> [6.9/7] Patching SoundTriggerMiddlewareService Lifecycle.onStart (prevents infinite ISoundTriggerHw loop on M51)..."
 SERVICES_JAR="$ROOTFS/system/system/framework/services.jar"
 if [ -f "$SERVICES_JAR" ]; then
