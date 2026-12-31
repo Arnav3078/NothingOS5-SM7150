@@ -98,10 +98,12 @@ if [ -d "$ROOTFS/product/overlay" ]; then
     line="${line%%#*}"
     line="$(echo "$line" | xargs)"
     [ -z "$line" ] && continue
-    if [ -e "$ROOTFS/product/overlay/$line" ]; then
-      echo "    Removing /product/overlay/$line"
-      sudo rm -rf "$ROOTFS/product/overlay/$line"
-    fi
+    for ovl_dir in "$ROOTFS/product/overlay" "$ROOTFS/system/product/overlay"; do
+      if [ -e "$ovl_dir/$line" ]; then
+        echo "    Removing ${ovl_dir#$ROOTFS}/$line"
+        sudo rm -rf "$ovl_dir/$line"
+      fi
+    done
   done < "$ROOT_DIR/patches/overlays_remove.txt"
 fi
 
@@ -1033,8 +1035,11 @@ fi
 # Fixes Settings crash when opening Fingerprint on M51 side capacitive sensor:
 #   NullPointerException: FingerprintSettingsRequireScreenOnToAuthPreferenceController.isChecked() on null
 # Preserves original APK Sig Block 42 (appId=1000 / platform signature).
-NTSET_APK="$ROOTFS/system_ext/priv-app/NothingSettings/NothingSettings.apk"
+for NTSET_APK in \
+  "$ROOTFS/system_ext/priv-app/NothingSettings/NothingSettings.apk" \
+  "$ROOTFS/system/system_ext/priv-app/NothingSettings/NothingSettings.apk"; do
 if [ -f "$NTSET_APK" ]; then
+  echo "    Patching ${NTSET_APK#$ROOTFS}..."
   sudo python3 - "$NTSET_APK" << 'SETPY'
 import hashlib, os, struct, sys, zipfile, zlib
 
@@ -1138,7 +1143,50 @@ SETPY
   if command -v setfattr >/dev/null 2>&1; then
     sudo setfattr -n security.selinux -v "u:object_r:system_file:s0" "$NTSET_APK" 2>/dev/null || true
   fi
-  sudo rm -rf "$ROOTFS/system_ext/priv-app/NothingSettings/oat" 2>/dev/null || true
+  sudo rm -rf "$(dirname "$NTSET_APK")/oat" 2>/dev/null || true
+fi
+done
+
+# 6.955c: Remove broken NTCamera (missing libcameradecision.so & INtCamSession HAL);
+#         OpenCamera (/system/app/OpenCamera/OpenCamera.apk) is kept as the working camera.
+for NTCAM_DIR in \
+  "$ROOTFS/system_ext/priv-app/NTCamera" \
+  "$ROOTFS/system/system_ext/priv-app/NTCamera"; do
+  if [ -d "$NTCAM_DIR" ]; then
+    echo "    Removing broken ${NTCAM_DIR#$ROOTFS} (keeping OpenCamera)"
+    sudo rm -rf "$NTCAM_DIR"
+  fi
+done
+
+# 6.955d: Remove RAM Plus (zram_loopback flash swap) from vendor fstab.qcom; keep fast RAM-only lz4 ZRAM (50%)
+for FSTAB in "$ROOTFS/vendor/etc/fstab.qcom"; do
+  if [ -f "$FSTAB" ]; then
+    sudo python3 - "$FSTAB" << 'ZRPY'
+import re, sys
+path = sys.argv[1]
+txt = open(path, "r", encoding="utf-8", errors="ignore").read()
+out = []
+changed = False
+for line in txt.splitlines():
+    if "/dev/block/zram0" in line and not line.strip().startswith("#"):
+        new_line = re.sub(r",?zram_loopback_path=[^,\s]+", "", line)
+        new_line = re.sub(r",?zram_loopback_size=[^,\s]+", "", new_line)
+        new_line = new_line.replace("zramsize=100%", "zramsize=50%")
+        if new_line != line:
+            changed = True
+            print(f"    Updated zram fstab line: {new_line.strip()}")
+        out.append(new_line)
+    else:
+        out.append(line)
+if changed:
+    open(path, "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
+ZRPY
+  fi
+done
+
+# 6.955e: Ensure product.prop overrides also apply to /system/product/etc/build.prop if duplicated
+if [ -f "$ROOTFS/system/product/etc/build.prop" ]; then
+  apply_prop_file "$ROOT_DIR/patches/props/product.prop" "$ROOTFS/system/product/etc/build.prop"
 fi
 
 echo "==> [6.96/7] Patching vendor composer@2.4-service to skip unknown Android 17 commands (0x8000000)..."

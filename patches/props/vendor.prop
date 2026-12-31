@@ -48,3 +48,7 @@ persist.sys.disable_rescue=true
 # Fix Android 17 SurfaceFlinger + SM7150 SDM HWC2 color mode mismatch
 # Prevents: HWCDisplay::SetClientTarget: New Dataspace = 142671872 not matching Dataspace from color mode = 0
 ro.surface_flinger.use_color_management=false
+vendor.fingerprint.aidl.support=1
+ro.surface_flinger.max_frame_buffer_acquired_buffers=3
+debug.sf.enable_triple_buffering=1
+debug.sf.disable_backpressure=0
