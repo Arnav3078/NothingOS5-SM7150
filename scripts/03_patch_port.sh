@@ -1186,7 +1186,7 @@ done
 
 # 6.955e: Ensure product.prop overrides also apply to /system/product/etc/build.prop if duplicated
 if [ -f "$ROOTFS/system/product/etc/build.prop" ]; then
-  set_prop_file "$ROOT_DIR/patches/props/product.prop" "$ROOTFS/system/product/etc/build.prop"
+  set_prop_file "$ROOTFS/system/product/etc/build.prop" "$ROOT_DIR/patches/props/product.prop"
 fi
 
 echo "==> [6.96/7] Patching vendor composer@2.4-service to skip unknown Android 17 commands (0x8000000)..."
