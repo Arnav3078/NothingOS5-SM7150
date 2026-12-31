@@ -1118,6 +1118,38 @@ with zipfile.ZipFile(src_apk, "r") as zin, zipfile.ZipFile(tmp_apk, "w") as zout
             if patch_fp_npe(buf):
                 data = bytes(buf)
                 patched = True
+        if zi.filename == "classes4.dex" and b"NtFingerprintEnrollEnrolling;" in data:
+            buf = bytearray(data)
+            c4_patched = 0
+            # b0(): m1.getClass(); const/16 v1, 8; m1.setVisibility(v1)
+            b0_seq = struct.pack("<10H", 0x2054, 0x0fd3, 0x106e, 0x4be2, 0x0000, 0x0113, 0x0008, 0x206e, 0x0769, 0x0010)
+            # F2(): m1.getClass(); const/16 v1, 8; m1.setVisibility(v1)
+            f2_m1_seq = struct.pack("<10H", 0x6054, 0x0fd3, 0x106e, 0x4be2, 0x0000, 0x0113, 0x0008, 0x206e, 0x0769, 0x0010)
+            for label, seq in (("b0.m1", b0_seq), ("F2.m1", f2_m1_seq)):
+                idx = buf.find(seq)
+                if idx != -1:
+                    buf[idx : idx + len(seq)] = b"\x00" * len(seq)
+                    print(f"    Patched NtFingerprintEnrollEnrolling.{label} @ 0x{idx:x} -> nop ({len(seq)}B)")
+                    c4_patched += 1
+            # F2(): q1.getClass(); q1.setProgress(...)
+            f2_q1_off = 0x12f48a
+            if f2_q1_off + 16 <= len(buf) and struct.unpack_from("<H", buf, f2_q1_off)[0] == 0x6654:
+                buf[f2_q1_off : f2_q1_off + 16] = b"\x00" * 16
+                print(f"    Patched NtFingerprintEnrollEnrolling.F2.q1 @ 0x{f2_q1_off:x} -> nop (16B)")
+                c4_patched += 1
+            # S2() -> return-void (UDFPS LottieAnimationView q1 is null on side-mounted FP)
+            s2_off = 0x12ee90
+            if s2_off + 16 <= len(buf) and struct.unpack_from("<I", buf, s2_off + 12)[0] == 47:
+                insns_sz = 47
+                struct.pack_into("<H", buf, s2_off + 16, 0x000e)
+                buf[s2_off + 18 : s2_off + 16 + insns_sz * 2] = b"\x00" * ((insns_sz - 1) * 2)
+                print(f"    Patched NtFingerprintEnrollEnrolling.S2() @ 0x{s2_off:x} -> return-void")
+                c4_patched += 1
+            if c4_patched > 0:
+                buf[12:32] = hashlib.sha1(buf[32:]).digest()
+                struct.pack_into("<I", buf, 8, zlib.adler32(buf[12:]) & 0xffffffff)
+                data = bytes(buf)
+                patched = True
         if zi.filename.endswith(".so") and zi.compress_type == 0:
             hdr_end = zout.fp.tell() + 30 + len(zi.filename.encode("utf-8"))
             pad = (16384 - (hdr_end % 16384)) % 16384
@@ -1187,9 +1219,12 @@ ZRPY
   fi
 done
 
-# 6.955e: Ensure product.prop overrides also apply to /system/product/etc/build.prop if duplicated
+# 6.955e: Ensure product.prop & system_ext.prop overrides also apply to duplicated /system/* copies
 if [ -f "$ROOTFS/system/product/etc/build.prop" ]; then
   set_prop_file "$ROOTFS/system/product/etc/build.prop" "$ROOT_DIR/patches/props/product.prop"
+fi
+if [ -f "$ROOTFS/system/system_ext/etc/build.prop" ]; then
+  set_prop_file "$ROOTFS/system/system_ext/etc/build.prop" "$ROOT_DIR/patches/props/system_ext.prop"
 fi
 
 # 6.955f: Patch NTGallery.apk isNothingDevice=true (fixes "not pre-installed, please install it first")
